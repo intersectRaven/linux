@@ -1422,3 +1422,13 @@ helpers take a ``const struct mnt_idmap *``. mnt_idmap() and file_mnt_idmap()
 return one. The idmapping is immutable so nothing should have modified it
 anyway. References are taken and dropped via mnt_idmap_get() and
 mnt_idmap_put() as before, both accept a const pointer.
+
+---
+
+**mandatory**
+
+A dentry no longer holds a reference on its parent. Instead a parent holds
+one reference for as long as ->d_children isn't empty. So d_count() of a
+directory no longer grows with the number of its children. Anything that
+compares d_count() of a directory with the number of children it expects
+needs to be adjusted. autofs was the only in-tree user that did.
