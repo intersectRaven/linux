@@ -1432,3 +1432,11 @@ one reference for as long as ->d_children isn't empty. So d_count() of a
 directory no longer grows with the number of its children. Anything that
 compares d_count() of a directory with the number of children it expects
 needs to be adjusted. autofs was the only in-tree user that did.
+
+---
+
+**mandatory**
+
+->d_time is gone. Filesystems that kept a timestamp or a verifier for
+->d_revalidate() in it now keep it in ->d_fsdata or in what ->d_fsdata points
+to.
