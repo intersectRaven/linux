@@ -1417,37 +1417,86 @@ static void nfs_set_verifier_delegated(unsigned long *verf)
 	*verf |= NFS_VERF_DELEGATED;
 }
 
-#if IS_ENABLED(CONFIG_NFS_V4)
-static void nfs_unset_verifier_delegated(unsigned long *verf)
-{
-	*verf &= ~NFS_VERF_DELEGATED;
-}
-#endif /* IS_ENABLED(CONFIG_NFS_V4) */
-
 static bool nfs_test_verifier_delegated(unsigned long verf)
 {
 	return verf & NFS_VERF_DELEGATED;
 }
 
-static bool nfs_verifier_is_delegated(struct dentry *dentry)
+/*
+ * ->d_fsdata didn't hold the verifier but a pointer. Take ->d_lock to find
+ * out what it points to. See the comment for NFS_FSDATA_PTR.
+ */
+static noinline unsigned long
+nfs_dentry_verifier_slowpath(struct dentry *dentry)
 {
-	return nfs_test_verifier_delegated(dentry->d_time);
+	unsigned long verf;
+
+	spin_lock(&dentry->d_lock);
+	verf = (unsigned long)dentry->d_fsdata;
+	if (verf & NFS_FSDATA_PTR) {
+		if (dentry->d_flags & DCACHE_NFSFS_RENAMED)
+			verf = nfs_dentry_unlinkdata(dentry)->verf;
+		else
+			verf = NFS_VERF_NONE;
+	}
+	spin_unlock(&dentry->d_lock);
+	return verf;
 }
 
-static void nfs_set_verifier_locked(struct dentry *dentry, unsigned long verf)
+/*
+ * Return the verifier of @dentry. This may be called without any locks held
+ * and from RCU-walk. It must not be called with ->d_lock held.
+ */
+static inline unsigned long nfs_dentry_verifier(struct dentry *dentry)
+{
+	unsigned long verf = (unsigned long)READ_ONCE(dentry->d_fsdata);
+
+	if (unlikely(verf & NFS_FSDATA_PTR))
+		return nfs_dentry_verifier_slowpath(dentry);
+	return verf;
+}
+
+#if IS_ENABLED(CONFIG_NFS_V4)
+static void nfs_unset_verifier_delegated(struct dentry *dentry)
+{
+	unsigned long verf = (unsigned long)dentry->d_fsdata;
+
+	lockdep_assert_held(&dentry->d_lock);
+	if (!(verf & NFS_FSDATA_PTR))
+		WRITE_ONCE(dentry->d_fsdata,
+			   (void *)(verf & ~NFS_VERF_DELEGATED));
+	else if (dentry->d_flags & DCACHE_NFSFS_RENAMED)
+		nfs_dentry_unlinkdata(dentry)->verf &= ~NFS_VERF_DELEGATED;
+}
+#endif /* IS_ENABLED(CONFIG_NFS_V4) */
+
+/*
+ * If the verifier replaced the devname of a former root dentry the devname
+ * is returned. The caller has to free it after dropping ->d_lock.
+ */
+static void *nfs_set_verifier_locked(struct dentry *dentry, unsigned long verf)
 {
 	struct inode *inode = d_inode(dentry);
 	struct inode *dir = d_inode_rcu(dentry->d_parent);
+	void *devname_garbage = NULL;
 
 	/* A root dentry has no parent directory and thus no verifier. */
 	if (IS_ROOT(dentry))
-		return;
+		return NULL;
 	if (!dir || !nfs_verify_change_attribute(dir, verf))
-		return;
+		return NULL;
 	if (NFS_PROTO(dir)->have_delegation(dir, FMODE_READ, 0) ||
 	    (inode && NFS_PROTO(inode)->have_delegation(inode, FMODE_READ, 0)))
 		nfs_set_verifier_delegated(&verf);
-	dentry->d_time = verf;
+	if (!nfs_fsdata_is_ptr(dentry->d_fsdata)) {
+		WRITE_ONCE(dentry->d_fsdata, (void *)verf);
+	} else if (dentry->d_flags & DCACHE_NFSFS_RENAMED) {
+		nfs_dentry_unlinkdata(dentry)->verf = verf;
+	} else {
+		devname_garbage = nfs_fsdata_to_ptr(dentry->d_fsdata);
+		WRITE_ONCE(dentry->d_fsdata, (void *)verf);
+	}
+	return devname_garbage;
 }
 
 /**
@@ -1462,10 +1511,12 @@ static void nfs_set_verifier_locked(struct dentry *dentry, unsigned long verf)
  */
 void nfs_set_verifier(struct dentry *dentry, unsigned long verf)
 {
+	void *devname_garbage;
 
 	spin_lock(&dentry->d_lock);
-	nfs_set_verifier_locked(dentry, verf);
+	devname_garbage = nfs_set_verifier_locked(dentry, verf);
 	spin_unlock(&dentry->d_lock);
+	kfree(devname_garbage);
 }
 EXPORT_SYMBOL_GPL(nfs_set_verifier);
 
@@ -1480,7 +1531,7 @@ static void nfs_clear_verifier_file(struct inode *inode)
 		dir = d_inode_rcu(alias->d_parent);
 		if (!dir ||
 		    !NFS_PROTO(dir)->have_delegation(dir, FMODE_READ, 0))
-			nfs_unset_verifier_delegated(&alias->d_time);
+			nfs_unset_verifier_delegated(alias);
 		spin_unlock(&alias->d_lock);
 	}
 }
@@ -1497,7 +1548,7 @@ static void nfs_clear_verifier_directory(struct inode *dir)
 		hlist_entry(dir->i_dentry.first, struct dentry, d_alias);
 
 	spin_lock(&this_parent->d_lock);
-	nfs_unset_verifier_delegated(&this_parent->d_time);
+	nfs_unset_verifier_delegated(this_parent);
 	dentry = d_first_child(this_parent);
 	hlist_for_each_entry_from(dentry, d_sib) {
 		if (unlikely(dentry->d_flags & DCACHE_DENTRY_CURSOR))
@@ -1507,7 +1558,7 @@ static void nfs_clear_verifier_directory(struct inode *dir)
 		    NFS_PROTO(inode)->have_delegation(inode, FMODE_READ, 0))
 			continue;
 		spin_lock_nested(&dentry->d_lock, DENTRY_D_LOCK_NESTED);
-		nfs_unset_verifier_delegated(&dentry->d_time);
+		nfs_unset_verifier_delegated(dentry);
 		spin_unlock(&dentry->d_lock);
 	}
 	spin_unlock(&this_parent->d_lock);
@@ -1537,12 +1588,14 @@ void nfs_clear_verifier_delegated(struct inode *inode)
 EXPORT_SYMBOL_GPL(nfs_clear_verifier_delegated);
 #endif /* IS_ENABLED(CONFIG_NFS_V4) */
 
-static int nfs_dentry_verify_change(struct inode *dir, struct dentry *dentry)
+static inline int nfs_dentry_verify_change(struct inode *dir,
+					   struct dentry *dentry,
+					   unsigned long verf)
 {
 	if (nfs_server_capable(dir, NFS_CAP_CASE_INSENSITIVE) &&
 	    d_really_is_negative(dentry))
-		return dentry->d_time == inode_peek_iversion_raw(dir);
-	return nfs_verify_change_attribute(dir, dentry->d_time);
+		return verf == inode_peek_iversion_raw(dir);
+	return nfs_verify_change_attribute(dir, verf);
 }
 
 /*
@@ -1550,15 +1603,18 @@ static int nfs_dentry_verify_change(struct inode *dir, struct dentry *dentry)
  * In the case it has, we assume that the dentries are untrustworthy
  * and may need to be looked up again.
  * If rcu_walk prevents us from performing a full check, return 0.
+ *
+ * nfs_dentry_verifier() takes ->d_lock if ->d_fsdata holds a pointer so we
+ * only call it once and pass the verifier of @dentry in @verf.
  */
 static int nfs_check_verifier(struct inode *dir, struct dentry *dentry,
-			      int rcu_walk)
+			      unsigned long verf, int rcu_walk)
 {
 	if (IS_ROOT(dentry))
 		return 1;
 	if (NFS_SERVER(dir)->flags & NFS_MOUNT_LOOKUP_CACHE_NONE)
 		return 0;
-	if (!nfs_dentry_verify_change(dir, dentry))
+	if (!nfs_dentry_verify_change(dir, dentry, verf))
 		return 0;
 
 	/* Revalidate nfsi->cache_change_attribute before we declare a match */
@@ -1568,7 +1624,7 @@ static int nfs_check_verifier(struct inode *dir, struct dentry *dentry,
 		if (__nfs_revalidate_inode(NFS_SERVER(dir), dir) < 0)
 			return 0;
 	}
-	if (!nfs_dentry_verify_change(dir, dentry))
+	if (!nfs_dentry_verify_change(dir, dentry, verf))
 		return 0;
 	return 1;
 }
@@ -1667,7 +1723,8 @@ int nfs_neg_need_reval(struct inode *dir, struct dentry *dentry,
 	/* Case insensitive server? Revalidate negative dentries */
 	if (nfs_server_capable(dir, NFS_CAP_CASE_INSENSITIVE))
 		return 1;
-	return !nfs_check_verifier(dir, dentry, flags & LOOKUP_RCU);
+	return !nfs_check_verifier(dir, dentry, nfs_dentry_verifier(dentry),
+				   flags & LOOKUP_RCU);
 }
 
 static int
@@ -1765,7 +1822,8 @@ out:
 	 * If the lookup failed despite the dentry change attribute being
 	 * a match, then we should revalidate the directory cache.
 	 */
-	if (!ret && nfs_dentry_verify_change(dir, dentry))
+	if (!ret &&
+	    nfs_dentry_verify_change(dir, dentry, nfs_dentry_verifier(dentry)))
 		nfs_mark_dir_for_revalidate(dir);
 	return nfs_lookup_revalidate_done(dir, dentry, inode, ret);
 }
@@ -1786,6 +1844,7 @@ nfs_do_lookup_revalidate(struct inode *dir, const struct qstr *name,
 			 struct dentry *dentry, unsigned int flags)
 {
 	struct inode *inode;
+	unsigned long verf;
 	int error = 0;
 
 	nfs_inc_stats(dir, NFSIOS_DENTRYREVALIDATE);
@@ -1804,12 +1863,13 @@ nfs_do_lookup_revalidate(struct inode *dir, const struct qstr *name,
 	    nfs_server_capable(dir, NFS_CAP_CASE_INSENSITIVE))
 		goto out_bad;
 
-	if (nfs_verifier_is_delegated(dentry))
+	verf = nfs_dentry_verifier(dentry);
+	if (nfs_test_verifier_delegated(verf))
 		return nfs_lookup_revalidate_delegated(dir, dentry, inode);
 
 	/* Force a full look up iff the parent directory has changed */
 	if (!(flags & (LOOKUP_EXCL | LOOKUP_REVAL)) &&
-	    nfs_check_verifier(dir, dentry, flags & LOOKUP_RCU)) {
+	    nfs_check_verifier(dir, dentry, verf, flags & LOOKUP_RCU)) {
 		error = nfs_lookup_verify_inode(inode, flags);
 		if (error) {
 			if (error == -ESTALE)
@@ -1973,13 +2033,27 @@ static void nfs_dentry_iput(struct dentry *dentry, struct inode *inode)
 
 static void nfs_d_release(struct dentry *dentry)
 {
-	/* free cached devname value, if it survived that far */
-	if (unlikely(dentry->d_fsdata)) {
-		if (dentry->d_flags & DCACHE_NFSFS_RENAMED)
+	void *devname = NULL;
+
+	if (likely(!nfs_fsdata_is_ptr(READ_ONCE(dentry->d_fsdata))))
+		return;
+
+	/*
+	 * Free cached devname value, if it survived that far. An RCU-walk
+	 * that still sees the dentry may be about to replace it with a
+	 * verifier, see nfs_set_verifier(). So take it out under ->d_lock.
+	 */
+	spin_lock(&dentry->d_lock);
+	if (nfs_fsdata_is_ptr(dentry->d_fsdata)) {
+		if (dentry->d_flags & DCACHE_NFSFS_RENAMED) {
 			WARN_ON(1);
-		else
-			kfree(dentry->d_fsdata);
+		} else {
+			devname = nfs_fsdata_to_ptr(dentry->d_fsdata);
+			WRITE_ONCE(dentry->d_fsdata, (void *)NFS_VERF_NONE);
+		}
 	}
+	spin_unlock(&dentry->d_lock);
+	kfree(devname);
 }
 
 const struct dentry_operations nfs_dentry_operations = {
@@ -2266,6 +2340,7 @@ nfs4_lookup_revalidate(struct inode *dir, const struct qstr *name,
 		       struct dentry *dentry, unsigned int flags)
 {
 	struct inode *inode;
+	unsigned long verf;
 
 	if (__nfs_lookup_revalidate(dentry, flags))
 		return -ECHILD;
@@ -2285,7 +2360,8 @@ nfs4_lookup_revalidate(struct inode *dir, const struct qstr *name,
 	if (inode == NULL)
 		goto full_reval;
 
-	if (nfs_verifier_is_delegated(dentry) ||
+	verf = nfs_dentry_verifier(dentry);
+	if (nfs_test_verifier_delegated(verf) ||
 	    nfs_have_directory_delegation(inode))
 		return nfs_lookup_revalidate_delegated(dir, dentry, inode);
 
@@ -2298,7 +2374,7 @@ nfs4_lookup_revalidate(struct inode *dir, const struct qstr *name,
 		goto reval_dentry;
 
 	/* Check if the directory changed */
-	if (!nfs_check_verifier(dir, dentry, flags & LOOKUP_RCU))
+	if (!nfs_check_verifier(dir, dentry, verf, flags & LOOKUP_RCU))
 		goto reval_dentry;
 
 	/* Let f_op->open() actually open (and revalidate) the file */
